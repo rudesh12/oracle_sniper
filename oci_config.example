@@ -1,0 +1,11 @@
+# OCI CLI config - example with placeholder values.
+# Save the real one as ~/.oci/config  (Windows: C:\Users\<you>\.oci\config, no extension).
+# Get it filled in by email: Actions -> "Email me my OCI CLI config" -> Run workflow.
+# Never commit the real file: .gitignore already blocks "config" and ".oci/".
+[DEFAULT]
+user=ocid1.user.oc1..<your-user-ocid>
+fingerprint=aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99
+tenancy=ocid1.tenancy.oc1..<your-tenancy-ocid>
+region=ap-mumbai-1
+# The API private key .pem you downloaded from the OCI console (not the SSH key).
+key_file=~/.oci/oci_api_key.pem

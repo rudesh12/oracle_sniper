@@ -1,0 +1,35 @@
+name: Email me my OCI CLI config
+
+# Manual only. Emails the OCI IDs (user/tenancy OCID, fingerprint, region) to
+# EMAIL_TO as a ready-to-use ~/.oci/config. Never the private key; prints nothing.
+# Only people with write access to the repo can run it.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  email:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Email config
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: python email_oci_config.py
