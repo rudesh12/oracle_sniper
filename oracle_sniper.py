@@ -1,9 +1,19 @@
 """
-OCI Always Free A1 "sniper".
+OCI Always Free instance "sniper".
 
-Keeps trying to launch a VM.Standard.A1.Flex instance until Oracle has capacity,
-then emails you the details. Designed to run from GitHub Actions on a cron, but
-works the same on any Linux box.
+Keeps trying to launch a list of instances until Oracle has capacity, then
+emails you the details. By default it asks for the whole Always Free compute
+allowance:
+
+    2 x VM.Standard.A1.Flex   (1 OCPU / 6 GB each, ARM)
+    2 x VM.Standard.E2.1.Micro (1/8 OCPU / 1 GB each, AMD)
+
+Designed to run from GitHub Actions on a cron, but works the same on any Linux box.
+
+FREE-TIER GUARD: before every launch the script checks what the compartment
+already uses and refuses any launch that would go over the Always Free limits
+(A1 2 OCPU / 12 GB, 2 Micro VMs, 200 GB block storage). On a Pay As You Go
+account a launch over those limits would succeed and be billed, so this matters.
 
 SAFE FOR PUBLIC REPOS: GitHub Actions logs of a public repo are public, so this
 script never prints OCIDs, IPs, emails or names of your resources. Everything
@@ -17,11 +27,16 @@ import re
 import smtplib
 import sys
 import time
+from dataclasses import dataclass, field
 from email.message import EmailMessage
 
 import oci
 
 IN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
+
+A1_SHAPE = "VM.Standard.A1.Flex"
+MICRO_SHAPE = "VM.Standard.E2.1.Micro"
+GONE = ("TERMINATED", "TERMINATING")
 
 # --------------------------------------------------------------------------- #
 # Redaction - nothing identifying may reach the (public) log
@@ -79,19 +94,71 @@ def env(name, default=None, required=False):
     return value
 
 
-def parse_shapes(raw):
-    """'2:12,1:6' -> [(2.0, 12.0), (1.0, 6.0)]"""
-    shapes = []
-    try:
-        for part in raw.split(","):
-            if part.strip():
-                ocpus, mem = part.strip().split(":")
-                shapes.append((float(ocpus), float(mem)))
-    except ValueError:
-        fail("SHAPE_CONFIGS must look like '2:12,1:6'")
-    if not shapes:
-        fail("SHAPE_CONFIGS is empty")
-    return shapes
+@dataclass
+class Target:
+    """One instance we want to exist."""
+    name: str
+    shape: str
+    ocpus: float = 0.0
+    mem: float = 0.0
+    ads: list = field(default_factory=list)
+    image_id: str = None
+
+    @property
+    def is_flex(self):
+        return self.shape.endswith(".Flex")
+
+    @property
+    def size(self):
+        if self.is_flex:
+            return f"{self.ocpus:g} OCPU/{self.mem:g} GB"
+        if self.shape == MICRO_SHAPE:
+            return "1/8 OCPU/1 GB"
+        return "fixed size"
+
+    @property
+    def label(self):
+        return f"{self.name} ({self.size})"
+
+
+DEFAULT_TARGETS = (
+    f"free-arm-1={A1_SHAPE}:1:6,"
+    f"free-arm-2={A1_SHAPE}:1:6,"
+    f"free-micro-1={MICRO_SHAPE},"
+    f"free-micro-2={MICRO_SHAPE}"
+)
+
+
+def parse_targets(raw):
+    """'a=VM.Standard.A1.Flex:1:6,b=VM.Standard.E2.1.Micro' -> [Target, Target]"""
+    usage = ("TARGETS must look like 'name=SHAPE:OCPUS:RAM_GB' for Flex shapes or "
+             "'name=SHAPE' for fixed shapes, separated by commas")
+    targets = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            fail(usage)
+        name, spec = (s.strip() for s in part.split("=", 1))
+        bits = spec.split(":")
+        try:
+            if bits[0].endswith(".Flex"):
+                if len(bits) != 3:
+                    fail(f"{usage} (Flex shape '{name}' needs OCPUS:RAM_GB)")
+                targets.append(Target(name, bits[0], float(bits[1]), float(bits[2])))
+            else:
+                if len(bits) != 1:
+                    fail(f"{usage} (fixed shape '{name}' takes no size)")
+                targets.append(Target(name, bits[0]))
+        except ValueError:
+            fail(usage)
+    if not targets:
+        fail("TARGETS is empty")
+    names = [t.name for t in targets]
+    if len(set(names)) != len(names):
+        fail("TARGETS has duplicate instance names")
+    return targets
 
 
 TENANCY = env("OCI_TENANCY_OCID", required=True)
@@ -112,22 +179,28 @@ if "PRIVATE KEY" in SSH_PUBLIC_KEY or not SSH_PUBLIC_KEY.startswith(("ssh-", "ec
          "It looks like a private key was pasted - never use the private key here.")
 
 SUBNET_OCID = env("OCI_SUBNET_OCID")                  # auto-detected if empty
-IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
 AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
-
-SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
-# Tried in order on every attempt: biggest free size first, then smaller ones.
-SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
-# Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
-IS_FLEX = SHAPE.endswith(".Flex")
-if not IS_FLEX:
-    SHAPE_CONFIGS = [(0, 0)]
-BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "100"))
-DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
+TARGETS = parse_targets(env("TARGETS", DEFAULT_TARGETS))
+# 50 GB is the default (OCI's minimum is 47-50 GB). 4 VMs x 50 GB = the whole
+# 200 GB Always Free block storage.
+BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "50"))
+if BOOT_VOLUME_GB < 47:
+    fail("BOOT_VOLUME_GB must be at least 47 (OCI minimum).")
+
+# Free-tier guard: never launch something that would be billed.
+FREE_TIER_GUARD = env("FREE_TIER_GUARD", "true").lower() not in ("false", "0", "no", "off")
+FREE_A1_OCPUS = float(env("FREE_A1_OCPUS", "2"))
+FREE_A1_MEMORY_GB = float(env("FREE_A1_MEMORY_GB", "12"))
+FREE_MICRO_COUNT = int(env("FREE_MICRO_COUNT", "2"))
+FREE_STORAGE_GB = float(env("FREE_STORAGE_GB", "200"))
+
 RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
+# Pause between two launch calls in one round. OCI rate-limits LaunchInstance hard
+# (a second call 3 s after the first got HTTP 429), so keep this generous.
+LAUNCH_GAP = int(env("LAUNCH_GAP_SECONDS", "20"))
 RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
 
 SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
@@ -178,24 +251,40 @@ def is_capacity_error(err):
     return "capacity" in f"{err.code} {err.message}".lower()
 
 
-def find_existing_instance(compute):
+def is_limit_error(err):
+    return err.code == "LimitExceeded" or "limit" in (err.message or "").lower()
+
+
+def live_instances(compute):
     instances = oci.pagination.list_call_get_all_results(
-        compute.list_instances, compartment_id=COMPARTMENT, display_name=DISPLAY_NAME
+        compute.list_instances, compartment_id=COMPARTMENT
     ).data
-    for inst in instances:
-        if inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-            return inst
-    return None
+    return [i for i in instances if i.lifecycle_state not in GONE]
 
 
-def pick_availability_domain(identity):
+def availability_domains(identity):
     if AVAILABILITY_DOMAIN:
-        return AVAILABILITY_DOMAIN
-    ads = identity.list_availability_domains(compartment_id=TENANCY).data
+        return [AVAILABILITY_DOMAIN]
+    ads = [ad.name for ad in identity.list_availability_domains(compartment_id=TENANCY).data]
     if not ads:
         fail("No availability domains found - check region / credentials.")
-    mask(ads[0].name)
-    return ads[0].name
+    for ad in ads:
+        mask(ad)
+    return ads
+
+
+def ads_offering(compute, ads, shape):
+    """ADs where this shape exists (E2.1.Micro is often in only one AD)."""
+    if AVAILABILITY_DOMAIN or len(ads) == 1:
+        return list(ads)
+    found = []
+    for ad in ads:
+        shapes = oci.pagination.list_call_get_all_results(
+            compute.list_shapes, compartment_id=COMPARTMENT, availability_domain=ad
+        ).data
+        if any(s.shape == shape for s in shapes):
+            found.append(ad)
+    return found
 
 
 def pick_subnet(network):
@@ -224,14 +313,21 @@ def has_internet_route(network, route_table_id):
                and r.destination == "0.0.0.0/0" for r in rules)
 
 
-def pick_image(compute):
-    if IMAGE_OCID:
-        return IMAGE_OCID
+_image_cache = {}
+
+
+def pick_image(compute, shape):
+    """Latest OS image that runs on this shape (ARM for A1, x86 for Micro)."""
+    override = env("OCI_IMAGE_OCID_MICRO" if shape == MICRO_SHAPE else "OCI_IMAGE_OCID")
+    if override:
+        return override
+    if shape in _image_cache:
+        return _image_cache[shape]
     images = compute.list_images(
         compartment_id=COMPARTMENT,
         operating_system=OS_NAME,
         operating_system_version=OS_VERSION,
-        shape=SHAPE,
+        shape=shape,
         sort_by="TIMECREATED",
         sort_order="DESC",
     ).data
@@ -239,8 +335,10 @@ def pick_image(compute):
                  and "gpu" not in i.display_name.lower()]
     chosen = (preferred or images or [None])[0]
     if chosen is None:
-        fail(f"No image found for {OS_NAME} {OS_VERSION} on {SHAPE}. Set OCI_IMAGE_OCID.")
-    log(f"Using image: {chosen.display_name}")  # public Oracle image name, not secret
+        fail(f"No image found for {OS_NAME} {OS_VERSION} on {shape}. "
+             "Set OCI_IMAGE_OCID (A1) / OCI_IMAGE_OCID_MICRO (Micro).")
+    log(f"Image for {shape}: {chosen.display_name}")  # public Oracle image name, not secret
+    _image_cache[shape] = chosen.id
     return chosen.id
 
 
@@ -261,10 +359,76 @@ def wait_until_running(compute, instance_id, timeout=600):
     state = None
     while time.time() < end:
         state = compute.get_instance(instance_id).data.lifecycle_state
-        if state in ("RUNNING", "TERMINATED", "TERMINATING"):
+        if state in ("RUNNING",) + GONE:
             return state
         time.sleep(10)
     return state
+
+
+# --------------------------------------------------------------------------- #
+# Free-tier guard
+# --------------------------------------------------------------------------- #
+
+
+class Usage:
+    """What the compartment already uses, compared with the Always Free limits."""
+
+    def __init__(self, a1_ocpus=0.0, a1_mem=0.0, micros=0, storage_gb=0.0):
+        self.a1_ocpus = a1_ocpus
+        self.a1_mem = a1_mem
+        self.micros = micros
+        self.storage_gb = storage_gb
+
+    def __str__(self):
+        return (f"A1 {self.a1_ocpus:g}/{FREE_A1_OCPUS:g} OCPU, {self.a1_mem:g}/{FREE_A1_MEMORY_GB:g} GB | "
+                f"Micro {self.micros}/{FREE_MICRO_COUNT} | "
+                f"storage {self.storage_gb:g}/{FREE_STORAGE_GB:g} GB")
+
+    def refusal(self, t):
+        """Why launching t would leave the Always Free tier, or None if it fits."""
+        if self.storage_gb + BOOT_VOLUME_GB > FREE_STORAGE_GB:
+            return (f"block storage would reach {self.storage_gb + BOOT_VOLUME_GB:g} GB "
+                    f"(free: {FREE_STORAGE_GB:g} GB)")
+        if t.shape == A1_SHAPE:
+            if self.a1_ocpus + t.ocpus > FREE_A1_OCPUS or self.a1_mem + t.mem > FREE_A1_MEMORY_GB:
+                return (f"A1 would reach {self.a1_ocpus + t.ocpus:g} OCPU / {self.a1_mem + t.mem:g} GB "
+                        f"(free: {FREE_A1_OCPUS:g} / {FREE_A1_MEMORY_GB:g}); "
+                        f"{self.a1_ocpus:g} OCPU / {self.a1_mem:g} GB already in use")
+            return None
+        if t.shape == MICRO_SHAPE:
+            if self.micros + 1 > FREE_MICRO_COUNT:
+                return f"already {self.micros} Micro VMs (free: {FREE_MICRO_COUNT})"
+            return None
+        return f"{t.shape} is not an Always Free shape"
+
+    def add(self, t):
+        self.storage_gb += BOOT_VOLUME_GB
+        if t.shape == A1_SHAPE:
+            self.a1_ocpus += t.ocpus
+            self.a1_mem += t.mem
+        elif t.shape == MICRO_SHAPE:
+            self.micros += 1
+
+
+def current_usage(compute, blockstorage, ads):
+    usage = Usage()
+    for inst in live_instances(compute):
+        if inst.shape == A1_SHAPE and inst.shape_config:
+            usage.a1_ocpus += inst.shape_config.ocpus or 0
+            usage.a1_mem += inst.shape_config.memory_in_gbs or 0
+        elif inst.shape == MICRO_SHAPE:
+            usage.micros += 1
+    # Boot volumes count even when kept after their instance was terminated.
+    for ad in ads:
+        boots = oci.pagination.list_call_get_all_results(
+            blockstorage.list_boot_volumes, availability_domain=ad, compartment_id=COMPARTMENT
+        ).data
+        usage.storage_gb += sum(b.size_in_gbs or 0 for b in boots if b.lifecycle_state not in GONE)
+    vols = oci.pagination.list_call_get_all_results(
+        blockstorage.list_volumes, compartment_id=COMPARTMENT
+    ).data
+    usage.storage_gb += sum(v.size_in_gbs or 0 for v in vols if v.lifecycle_state not in GONE)
+    return usage
 
 
 # --------------------------------------------------------------------------- #
@@ -272,102 +436,156 @@ def wait_until_running(compute, instance_id, timeout=600):
 # --------------------------------------------------------------------------- #
 
 
+def launch(compute, t, ad, subnet_id):
+    details = oci.core.models.LaunchInstanceDetails(
+        compartment_id=COMPARTMENT,
+        availability_domain=ad,
+        display_name=t.name,
+        shape=t.shape,
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+            ocpus=t.ocpus, memory_in_gbs=t.mem
+        ) if t.is_flex else None,
+        source_details=oci.core.models.InstanceSourceViaImageDetails(
+            image_id=t.image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
+        ),
+        create_vnic_details=oci.core.models.CreateVnicDetails(
+            subnet_id=subnet_id, assign_public_ip=True
+        ),
+        metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+    )
+    return compute.launch_instance(details, retry_strategy=NO_RETRY).data
+
+
+def report_created(compute, network, t, inst, state):
+    ip = public_ip_of(compute, network, inst.id)
+    mask(ip)
+    ip_text = ip or "(not assigned yet - check the console)"
+    log(f"SUCCESS: {t.label} is {state}. Details sent by email (not logged).")
+    send_email(
+        f"OCI instance created: {t.name}",
+        f"Your Oracle Cloud instance is ready.\n\n"
+        f"Name:      {t.name}\n"
+        f"Shape:     {t.shape} ({t.size} RAM)\n"
+        f"Region:    {OCI_CONFIG['region']}\n"
+        f"State:     {state}\n"
+        f"Public IP: {ip_text}\n"
+        f"OCID:      {inst.id}\n\n"
+        f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
+        f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n",
+    )
+
+
+def finish(created, blocked):
+    """All targets are either created or blocked: report and stop the workflow."""
+    if blocked:
+        lines = "\n".join(f"- {name}: {reason}" for name, reason in blocked.items())
+        log(f"Stopping. {len(blocked)} instance(s) cannot be created for free:")
+        for name, reason in blocked.items():
+            log(f"  {name}: {reason}")
+        send_email(
+            "OCI sniper stopped",
+            f"Created this time: {', '.join(created) or 'none'}\n\n"
+            f"These instances were NOT created, because they would leave the Always Free tier "
+            f"or OCI refused them with a limit error:\n{lines}\n\n"
+            "Free up the quota (terminate the instance using it, and tick 'Permanently delete "
+            "the attached boot volume'), then re-enable the workflow.",
+        )
+    else:
+        log("All instances exist. Done.")
+    set_github_output("done", "true")
+
+
 def run():
     identity = oci.identity.IdentityClient(OCI_CONFIG)
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
+    blockstorage = oci.core.BlockstorageClient(OCI_CONFIG)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
+    existing = {i.display_name for i in live_instances(compute)}
+    pending = []
+    for t in TARGETS:
+        if t.name in existing:
+            log(f"{t.label}: already exists")
+        else:
+            pending.append(t)
+    if not pending:
+        finish([], {})
         return
 
-    ad = pick_availability_domain(identity)
+    ads = availability_domains(identity)
     subnet_id = pick_subnet(network)
-    image_id = pick_image(compute)
-    sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+    blocked = {}
+    for t in pending:
+        t.ads = ads_offering(compute, ads, t.shape)
+        if not t.ads:
+            blocked[t.name] = f"{t.shape} is not offered in {OCI_CONFIG['region']}"
+            continue
+        t.image_id = pick_image(compute, t.shape)
 
+    log(f"Region {OCI_CONFIG['region']} | wanted: {', '.join(t.label for t in pending)} | "
+        f"boot volume {BOOT_VOLUME_GB} GB each | free-tier guard {'on' if FREE_TIER_GUARD else 'OFF'}")
+
+    created = []
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
     while True:
         attempt += 1
         wait = RETRY_INTERVAL
-        limit_hits = 0
+        usage = None
+        if FREE_TIER_GUARD:
+            usage = current_usage(compute, blockstorage, ads)
+            if attempt == 1:
+                log(f"In use now: {usage}")
 
-        for ocpus, mem in SHAPE_CONFIGS:
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                display_name=DISPLAY_NAME,
-                shape=SHAPE,
-                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=ocpus, memory_in_gbs=mem
-                ) if IS_FLEX else None,
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
-                ),
-                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-            )
+        launched_one = False
+        for t in list(pending):
+            if t.name in blocked:
+                continue
+            if usage:
+                reason = usage.refusal(t)
+                if reason:
+                    log(f"{t.label}: skipped - {reason}")
+                    blocked[t.name] = reason
+                    continue
+            if launched_one:
+                time.sleep(LAUNCH_GAP)  # stay under the LaunchInstance rate limit
+            launched_one = True
+
+            ad = t.ads[(attempt - 1) % len(t.ads)]
             try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
+                inst = launch(compute, t, ad, subnet_id)
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
+                    log(f"#{attempt} {t.label}: out of capacity")
                     continue
                 if err.status == 429:
                     log(f"#{attempt} rate limited (429) - backing off")
                     wait = RETRY_INTERVAL * 3
                     break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free A1 quota on another instance.",
-                        )
-                        set_github_output("done", "true")
-                        return
+                if is_limit_error(err):
+                    log(f"#{attempt} {t.label}: service limit exceeded")
+                    blocked[t.name] = f"OCI limit error: {describe_error(err)}"
                     continue
                 raise
 
             mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
+            log(f"Launch accepted for {t.label}! Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+            if state in GONE:
+                log(f"{t.label} went to {state} (capacity reclaimed). Will retry.")
                 continue
+            report_created(compute, network, t, inst, state)
+            created.append(t.name)
+            pending.remove(t)
+            if usage:
+                usage.add(t)
 
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
+        if not [t for t in pending if t.name not in blocked]:
+            finish(created, blocked)
             return
-
         if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
+            left = ", ".join(t.name for t in pending if t.name not in blocked)
+            log(f"No capacity yet for: {left} ({attempt} attempt(s)). Next scheduled run will retry.")
             return
         time.sleep(wait)
 

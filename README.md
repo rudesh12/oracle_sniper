@@ -1,12 +1,12 @@
-# OCI Free ARM Instance Sniper
+# OCI Always Free Instance Sniper
 
-Oracle Cloud's **Always Free ARM instance** (`VM.Standard.A1.Flex`, up to 2 OCPU / 12 GB RAM)
-is often unavailable in popular regions such as Mumbai, Hyderabad, Frankfurt or Ashburn,
+Oracle Cloud's **Always Free instances** (ARM `VM.Standard.A1.Flex`, 2 OCPU / 12 GB RAM in total,
+and two AMD `VM.Standard.E2.1.Micro`) are often unavailable in popular regions such as Mumbai, Hyderabad, Frankfurt or Ashburn,
 failing with **"Out of host capacity"**.
 
 This project runs on **GitHub Actions** every 15 minutes, retries the launch about once a
-minute, and as soon as Oracle has capacity it creates the instance and **emails you** the
-details. After success the workflow **disables itself**.
+minute, and as soon as Oracle has capacity it creates the instances and **emails you** the
+details. When everything it can get for free exists, the workflow **disables itself**.
 
 - Free: GitHub Actions minutes are unlimited for public repositories
 - No PC or server has to stay on
@@ -16,12 +16,20 @@ details. After success the workflow **disables itself**.
 
 ## How it works
 
-1. Checks whether an instance with the same name already exists (if so, it stops).
-2. Auto-detects the availability domain, a public subnet and the latest Ubuntu 24.04 ARM image.
-3. Tries the configured sizes in order, by default `2 OCPU/12 GB` → `1/6`.
-4. On "out of capacity" it waits 60 s and retries; on `429 TooManyRequests` it backs off 3x longer.
-5. On success it waits until the instance is `RUNNING`, sends the public IP and OCID **by email
-   only**, and disables the workflow.
+1. Reads the list of wanted instances (`TARGETS`). By default the whole Always Free compute allowance:
+   `free-arm-1` and `free-arm-2` (A1, 1 OCPU / 6 GB each), `free-micro-1` and `free-micro-2`
+   (E2.1.Micro, 1/8 OCPU / 1 GB each), each with a 50 GB boot volume (4 × 50 = the free 200 GB).
+2. Skips any target whose name already exists.
+3. **Free-tier guard:** counts what the compartment already uses (A1 OCPUs and memory, Micro VMs,
+   boot and block volume GB) and skips any target that would go over the Always Free limits.
+   Example: if you already have one A1 instance with 2 OCPU / 12 GB, the two A1 targets are
+   skipped and only the Micro VMs are tried.
+4. Auto-detects the availability domain, a public subnet and the latest Ubuntu 24.04 image for
+   each shape (ARM for A1, x86 for Micro).
+5. On "out of capacity" it waits 60 s and retries, with 20 s between launch calls;
+   on `429 TooManyRequests` it backs off 3x longer.
+6. Every instance that reaches `RUNNING` is emailed to you (public IP and OCID, **by email only**).
+   When every target is created or skipped, it emails a summary and disables the workflow.
 
 ---
 
@@ -72,26 +80,28 @@ Repository → **Settings → Secrets and variables → Actions → New reposito
 | `EMAIL_TO` | recipient (defaults to `SMTP_USER`) | No |
 | `OCI_KEY_PASSPHRASE` | only if your API key has a passphrase | No |
 | `OCI_COMPARTMENT_OCID` | defaults to the root compartment (tenancy) | No |
-| `OCI_SUBNET_OCID`, `OCI_IMAGE_OCID`, `OCI_AVAILABILITY_DOMAIN` | empty = auto-detect | No |
+| `OCI_SUBNET_OCID`, `OCI_IMAGE_OCID` (A1), `OCI_IMAGE_OCID_MICRO`, `OCI_AVAILABILITY_DOMAIN` | empty = auto-detect | No |
 
 Optional **Variables** (same page, *Variables* tab). These are not secret and are visible in logs:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OCI_REGION` | `ap-mumbai-1` | your home region, e.g. `ap-hyderabad-1`, `eu-frankfurt-1` |
-| `SHAPE` | `VM.Standard.A1.Flex` | instance shape; `VM.Standard.E2.1.Micro` (free AMD) is handy for a test run |
-| `SHAPE_CONFIGS` | `2:12,1:6` | `OCPU:RAM_GB` sizes, tried in order (Flex shapes only) |
-| `BOOT_VOLUME_GB` | `100` | boot disk size (Always Free total is 200 GB) |
-| `DISPLAY_NAME` | `free-arm-server` | instance name |
+| `TARGETS` | 2 × A1 1/6 + 2 × Micro | comma list of `name=SHAPE:OCPUS:RAM_GB` (Flex) or `name=SHAPE` (fixed), e.g. `web=VM.Standard.A1.Flex:2:12,tiny=VM.Standard.E2.1.Micro` |
+| `BOOT_VOLUME_GB` | `50` | boot disk size per instance (Always Free total is 200 GB) |
+| `FREE_TIER_GUARD` | `true` | `false` lets it launch beyond the Always Free limits (**may be billed**) |
+| `LAUNCH_GAP_SECONDS` | `20` | pause between two launch calls (OCI rate-limits launches) |
 | `RUN_MINUTES` | `25` | how long one run keeps retrying (keep below the workflow `timeout-minutes: 35`) |
 | `RETRY_INTERVAL_SECONDS` | `60` | delay between attempts (don't go lower) |
 
 ### 7. Run it
-**Actions → OCI A1 Sniper → Run workflow.** The log looks like this:
+**Actions → OCI Free Tier Sniper → Run workflow.** The log looks like this:
 ```
-[10:01:12] Using image: Canonical-Ubuntu-24.04-aarch64-...
-[10:01:13] Region ap-mumbai-1 | VM.Standard.A1.Flex | trying: 2 OCPU/12 GB, 1 OCPU/6 GB
-[10:01:14] #1 2 OCPU/12 GB: out of capacity
+[10:01:12] Image for VM.Standard.A1.Flex: Canonical-Ubuntu-24.04-aarch64-...
+[10:01:13] Image for VM.Standard.E2.1.Micro: Canonical-Ubuntu-24.04-...
+[10:01:13] Region ap-mumbai-1 | wanted: free-arm-1 (1 OCPU/6 GB), ... | boot volume 50 GB each | free-tier guard on
+[10:01:14] In use now: A1 0/2 OCPU, 0/12 GB | Micro 0/2 | storage 0/200 GB
+[10:01:15] #1 free-arm-1 (1 OCPU/6 GB): out of capacity
 ```
 After that the schedule keeps it running. When you get the email, connect with:
 ```bash
@@ -123,11 +133,13 @@ ssh -i oci_ssh ubuntu@<PUBLIC_IP>
 - **Upgrading to Pay As You Go** is widely reported to make A1 capacity much easier to get. You are
   not charged while you stay within the Always Free limits (A1: 2 OCPU / 12 GB total since mid-2026; 200 GB block
   storage), but set up a **budget alert** (Billing → Budgets) just in case.
-- If you only got a smaller size such as `1:6`, you can create a second instance with the remaining
-  free quota: change `DISPLAY_NAME` and re-enable the workflow.
+- Want one big A1 instance instead of two? Set `TARGETS` to
+  `free-arm-server=VM.Standard.A1.Flex:2:12,free-micro-1=VM.Standard.E2.1.Micro,free-micro-2=VM.Standard.E2.1.Micro`.
+- The OCI console may still show an older "4 OCPUs and 24 GB" A1 banner; Oracle's Always Free
+  page says 2 OCPU / 12 GB. If your tenancy really gets more, raise `FREE_A1_OCPUS` / `FREE_A1_MEMORY_GB`.
 - GitHub disables scheduled workflows after 60 days without repository activity. Re-enable it from
   the Actions tab if needed.
-- To run again later: **Actions → OCI A1 Sniper → Enable workflow**.
+- To run again later: **Actions → OCI Free Tier Sniper → Enable workflow**.
 
 ### Private repositories
 Private repositories get 2,000 free Actions minutes per month. Set the variable `RUN_MINUTES=1`

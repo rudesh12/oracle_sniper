@@ -1,4 +1,4 @@
-name: OCI A1 Sniper
+name: OCI Free Tier Sniper
 
 # Safe for public repos:
 #  - every account-specific value is a SECRET (secrets are masked in logs, vars are not)
@@ -35,7 +35,7 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Try to launch instance
+      - name: Try to launch instances
         id: snipe
         env:
           # --- secrets (account specific, never visible in logs) ---
@@ -47,6 +47,7 @@ jobs:
           OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           OCI_IMAGE_OCID: ${{ secrets.OCI_IMAGE_OCID }}
+          OCI_IMAGE_OCID_MICRO: ${{ secrets.OCI_IMAGE_OCID_MICRO }}
           OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
@@ -54,15 +55,15 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           # --- optional tuning (not secret, visible in logs) ---
           OCI_REGION: ${{ vars.OCI_REGION }}
-          SHAPE: ${{ vars.SHAPE }}
-          SHAPE_CONFIGS: ${{ vars.SHAPE_CONFIGS }}
+          TARGETS: ${{ vars.TARGETS }}
           BOOT_VOLUME_GB: ${{ vars.BOOT_VOLUME_GB }}
-          DISPLAY_NAME: ${{ vars.DISPLAY_NAME }}
+          FREE_TIER_GUARD: ${{ vars.FREE_TIER_GUARD }}
           RUN_MINUTES: ${{ vars.RUN_MINUTES }}
           RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
+          LAUNCH_GAP_SECONDS: ${{ vars.LAUNCH_GAP_SECONDS }}
         run: python oracle_sniper.py
 
-      - name: Disable this workflow (instance obtained)
+      - name: Disable this workflow (finished)
         if: steps.snipe.outputs.done == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
