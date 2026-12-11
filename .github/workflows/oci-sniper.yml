@@ -58,6 +58,10 @@ jobs:
           TARGETS: ${{ vars.TARGETS }}
           BOOT_VOLUME_GB: ${{ vars.BOOT_VOLUME_GB }}
           FREE_TIER_GUARD: ${{ vars.FREE_TIER_GUARD }}
+          FREE_A1_OCPUS: ${{ vars.FREE_A1_OCPUS }}
+          FREE_A1_MEMORY_GB: ${{ vars.FREE_A1_MEMORY_GB }}
+          FREE_MICRO_COUNT: ${{ vars.FREE_MICRO_COUNT }}
+          FREE_STORAGE_GB: ${{ vars.FREE_STORAGE_GB }}
           RUN_MINUTES: ${{ vars.RUN_MINUTES }}
           RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
           LAUNCH_GAP_SECONDS: ${{ vars.LAUNCH_GAP_SECONDS }}
